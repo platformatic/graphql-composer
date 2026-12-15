@@ -3,6 +3,7 @@
 const assert = require('node:assert')
 const path = require('node:path')
 const { test } = require('node:test')
+const { ErrorWithProps } = require('mercurius')
 
 const {
   createComposerService,
@@ -280,6 +281,44 @@ test('should run a query with headers', async (t) => {
   const result = await graphqlRequest(service, query, undefined, headers)
 
   assert.deepStrictEqual(result, expectedResult)
+})
+
+test('should keep the extensions of an error of a subgraph', async (t) => {
+  const query = `
+    query {
+      secret
+    }
+  `
+
+  const services = await createGraphqlServices(t, [
+    {
+      mercurius: {
+        schema: 'type Query {\n  secret: String\n}',
+        resolvers: {
+          Query: {
+            secret: () => {
+              throw new ErrorWithProps('Not authenticated', { code: 'UNAUTHENTICATED' })
+            }
+          }
+        }
+      },
+      exposeIntrospection: false,
+      listen: true
+    }
+  ])
+  const options = {
+    subgraphs: services.map((service) => ({
+      server: { host: service.host }
+    }))
+  }
+
+  const { service } = await createComposerService(t, { compose, options })
+
+  await assert.rejects(graphqlRequest(service, query), (errors) => {
+    assert.strictEqual(errors[0].message, 'Not authenticated')
+    assert.deepStrictEqual(errors[0].extensions, { code: 'UNAUTHENTICATED' })
+    return true
+  })
 })
 
 test('should resolve variables when mercurius jit is enabled', async (t) => {
