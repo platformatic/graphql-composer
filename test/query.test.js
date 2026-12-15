@@ -282,6 +282,39 @@ test('should run a query with headers', async (t) => {
   assert.deepStrictEqual(result, expectedResult)
 })
 
+test('should not forward the host of the request to the subgraph', async (t) => {
+  const query = `
+    query {
+      host
+    }
+  `
+
+  const services = await createGraphqlServices(t, [
+    {
+      mercurius: {
+        schema: 'type Query {\n  host: String\n}',
+        resolvers: {
+          Query: {
+            host: (_, __, { reply: { request } }) => request.headers.host
+          }
+        }
+      },
+      exposeIntrospection: false,
+      listen: true
+    }
+  ])
+  const options = {
+    subgraphs: services.map((service) => ({
+      server: { host: service.host }
+    }))
+  }
+
+  const { service } = await createComposerService(t, { compose, options })
+  const result = await graphqlRequest(service, query, undefined, { host: 'gateway.example.com' })
+
+  assert.deepStrictEqual(result, { host: new URL(services[0].host).host })
+})
+
 test('should resolve variables when mercurius jit is enabled', async (t) => {
   const query = 'query GetBookById($id: ID!) { getBook(id: $id) { id genre } }'
 
