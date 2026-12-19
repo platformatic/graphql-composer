@@ -699,6 +699,20 @@ test.describe('subscriptions', () => {
     assert.deepStrictEqual(subgraph.messages.map(m => m.type), ['connection_init'])
   })
 
+  test('should close the connection to a subgraph that did not acknowledge it when the client unsubscribes', async (t) => {
+    const subgraph = await protocolSubgraph(t, () => {})
+    const client = await composedProtocolSubgraph(t, subgraph, { subscriptionAckTimeout: 60000 })
+
+    const events = client.iterate({ query: 'subscription { counter }' })
+    const pending = events.next()
+    await withTimeout((async () => { while (subgraph.messages.length === 0) { await sleep(10) } })(), 'connection_init')
+    const closed = new Promise(resolve => subgraph.sockets[0].on('close', resolve))
+
+    await events.return()
+    assert.strictEqual(await withTimeout(closed, 'the connection to the subgraph is closed'), 4499)
+    await pending
+  })
+
   test('should reject an invalid timeout of the acknowledgement of a subscription', async () => {
     for (const subscriptionAckTimeout of [0, -1, 1.5, '10']) {
       await assert.rejects(compose({ subscriptionAckTimeout }), /subscriptionAckTimeout must be a positive integer/)
