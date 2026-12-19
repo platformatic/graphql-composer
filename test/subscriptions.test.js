@@ -228,6 +228,43 @@ test.describe('subscriptions', () => {
     assert.deepStrictEqual(composer.toSchema().__schema.subscriptionType, { name: 'Events' })
   })
 
+  test('should name the Subscription type of a subgraph by the option, whatever the subgraph calls it', async (t) => {
+    const clock = {
+      name: 'clock',
+      mercurius: {
+        schema: 'schema { query: Query subscription: Ticks } type Query { time: String } type Ticks { tick: Int }',
+        subscription: true,
+        resolvers: { Query: { time: () => 'now' }, Ticks: { tick: { subscribe: (_, args, context) => context.pubsub.subscribe('TICK') } } }
+      },
+      listen: true
+    }
+    const events = eventsSubgraph()
+    const services = await createGraphqlServices(t, [events, clock])
+    const subgraphs = services.map(s => ({ name: s.name, server: { host: s.host } }))
+
+    for (const subscriptionTypeName of [undefined, 'Events']) {
+      const composer = await compose({ subscriptions: true, subscriptionTypeName, subgraphs })
+      const name = subscriptionTypeName ?? 'Subscription'
+
+      assert.deepStrictEqual(composer.toSchema().__schema.subscriptionType, { name })
+      assert.deepStrictEqual(Object.keys(composer.resolvers[name]), ['onEvent', 'counter', 'tick'])
+      assert.strictEqual(composer.resolvers.Ticks, undefined)
+      assert.match(composer.toSdl(), new RegExp(`type ${name} \\{\\n {2}onEvent\\(topic: String!\\): Event!\\n {2}counter: Int\\n {2}tick: Int\\n\\}`))
+      assert.doesNotMatch(composer.toSdl(), /type Ticks/)
+    }
+  })
+
+  test('should subscribe to a subgraph through the Subscription type the option names', async (t) => {
+    const { services, host } = await composedServices(t, [eventsSubgraph()], { subscriptionTypeName: 'Events' })
+    const client = createSubscriptionClient(t, host)
+
+    const received = take(client.iterate({ query: 'subscription { counter }' }), 1)
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'COUNTER', payload: { counter: 7 } })
+
+    assert.deepStrictEqual(await withTimeout(received, 'events'), [{ data: { counter: 7 } }])
+  })
+
   test('should refuse to subscribe to a root field of a non-null scalar type', async (t) => {
     const { host } = await composedServices(t, [eventsSubgraph({ schema: eventsSchema.replace('counter: Int', 'counter: Int!') })])
     const client = createSubscriptionClient(t, host)

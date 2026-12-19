@@ -307,7 +307,7 @@ A `Subscription` field that more than one subgraph publishes is resolved by `onC
       - `subscriptions` (boolean, optional) - Compose the `Subscription` type of the subgraphs, and resolve its fields by subscribing to the subgraph that publishes them, see [subscriptions](#subscriptions). **Default:** `false`: the `Subscription` type of the subgraphs is not part of the supergraph.
       - `queryTypeName` (string, optional) - The name of the `Query` type in the composed schema. **Default:** `'Query'`.
       - `mutationTypeName` (string, optional) - The name of the `Mutation` type in the composed schema. **Default:** `'Mutation'`.
-      - `subscriptionTypeName` (string, optional) - The name of the `Subscription` type in the composed schema, used with `subscriptions`. **Default:** `'Subscription'`.
+      - `subscriptionTypeName` (string, optional) - The name of the `Subscription` type in the composed schema, used with `subscriptions`. The `Subscription` type of each subgraph is composed under this name, whatever the subgraph calls it. **Default:** `'Subscription'`.
 
   - Returns
     - A `Promise` that resolves with a `Composer` instance.
