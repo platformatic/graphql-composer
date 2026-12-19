@@ -7,7 +7,7 @@ const { WebSocket } = require('undici')
 
 const { compose } = require('../')
 const { createGraphqlServices, createComposerService } = require('./helper')
-const { withoutConnectionHeaders } = require('../lib/subscription')
+const { subscribeToSubgraph, withoutConnectionHeaders } = require('../lib/subscription')
 const { headersOfRawHeaders } = require('../lib/headers')
 
 const TIMEOUT = 5000
@@ -330,6 +330,29 @@ test.describe('subscriptions', () => {
     await withTimeout(services[0].config.subscribed.promise, 'subscribed')
     services[0].service.graphql.pubsub.publish({ topic: 'EVENT.t', payload: { onEvent: { id: '1' } } })
     assert.deepStrictEqual(await withTimeout(received, 'events'), [{ data: { onEvent: { id: '1' } } }])
+  })
+
+  test('should answer a subscription of a subgraph with a URL that is not a WebSocket URL with an error', async (t) => {
+    for (const subscriptionUrl of [() => undefined, 'subgraph.internal:4000/graphql', 'http://subgraph.internal/graphql']) {
+      const { host } = await composedServices(t, [eventsSubgraph()], {
+        subgraphs: { events: { sdl: eventsSchema, server: { host: 'http://127.0.0.1:1', subscriptionUrl } } }
+      })
+      const client = createSubscriptionClient(t, host)
+
+      await assert.rejects(withTimeout(take(client.iterate({ query: 'subscription { counter }' }), 1), 'the error'), (errors) => {
+        assert.match(errors[0].message, /The subscription URL of subgraph 'events' is not a/)
+        return true
+      })
+    }
+  })
+
+  test('should refuse to subscribe with headers that are not legal', () => {
+    for (const headers of [{ 'bad header': 'x' }, { 'x-ok': 'line1\nline2' }, { displayName: 'Zoë ☃' }]) {
+      assert.throws(
+        () => subscribeToSubgraph({ subgraphName: 'events', url: 'ws://127.0.0.1:1/graphql', headers, query: 'subscription { counter }' }),
+        /headers of the subscription to subgraph 'events' are not legal/
+      )
+    }
   })
 
   test('should read the headers of a request as they were received', () => {
