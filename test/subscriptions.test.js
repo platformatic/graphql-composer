@@ -1023,6 +1023,69 @@ test.describe('subscriptions', () => {
     }
   })
 
+  test('should limit the subscriptions a connection of a client may have at once', async (t) => {
+    const { services, composer, host } = await composedServices(t, [eventsSubgraph()], { subscriptionLimit: 2 })
+    const client = createSubscriptionClient(t, host)
+    const other = createSubscriptionClient(t, host)
+    const calls = { subscribes: 0 }
+    const runSubscription = composer.runSubscription
+    composer.runSubscription = async function (...args) {
+      try { return await runSubscription.apply(this, args) } finally { calls.subscribes++ }
+    }
+
+    const first = client.iterate({ query: 'subscription { counter }' })
+    const second = client.iterate({ query: 'subscription { counter }' })
+    const firstEvent = first.next()
+    const secondEvent = second.next()
+    await withTimeout((async () => { while (calls.subscribes < 2) { await sleep(10) } })(), 'subscribed')
+
+    await assert.rejects(withTimeout(take(client.iterate({ query: 'subscription { counter }' }), 1), 'the error'), (errors) => {
+      assert.match(errors[0].message, /Cannot subscribe to Subscription\.counter: a connection may have 2 subscriptions at once/)
+      return true
+    })
+
+    // the limit is of a connection of a client
+    const otherEvent = take(other.iterate({ query: 'subscription { counter }' }), 1)
+
+    // and it is room again when a subscription is over
+    await second.return()
+    await secondEvent
+    const third = take(client.iterate({ query: 'subscription { counter }' }), 1)
+    await sleep(100)
+    for (const counter of [1, 2]) {
+      services[0].service.graphql.pubsub.publish({ topic: 'COUNTER', payload: { counter } })
+      await sleep(50)
+    }
+    assert.deepStrictEqual((await withTimeout(firstEvent, 'the first')).value, { data: { counter: 1 } })
+    assert.deepStrictEqual(await withTimeout(third, 'the third'), [{ data: { counter: 1 } }])
+    assert.deepStrictEqual(await withTimeout(otherEvent, 'the other'), [{ data: { counter: 1 } }])
+  })
+
+  test('should reject an invalid limit of subscriptions', async () => {
+    for (const subscriptionLimit of [0, -1, 1.5, '10']) {
+      await assert.rejects(compose({ subscriptionLimit }), /subscriptionLimit must be a positive integer/)
+    }
+  })
+
+  test('should ping the subgraph at the interval the keep alive option gives, and not otherwise', async (t) => {
+    for (const [options, pings] of [[{ subscriptionKeepAlive: 30 }, true], [{}, false], [{ subscriptionKeepAlive: 0 }, false]]) {
+      const subgraph = await protocolSubgraph(t, ack)
+      const client = await composedProtocolSubgraph(t, subgraph, options)
+
+      client.iterate({ query: 'subscription { counter }' }).next().catch(() => {})
+      await withTimeout((async () => { while (!subgraph.messages.some(m => m.type === 'subscribe')) { await sleep(10) } })(), 'subscribed')
+      await sleep(300)
+
+      assert.strictEqual(subgraph.messages.some(m => m.type === 'ping'), pings)
+    }
+  })
+
+  test('should reject an invalid interval of the keep alive of a subscription', async () => {
+    for (const subscriptionKeepAlive of [-1, 1.5, '10']) {
+      await assert.rejects(compose({ subscriptionKeepAlive }), /subscriptionKeepAlive must be a non-negative integer/)
+    }
+  })
+
   test('should derive the WebSocket URL of a subgraph of its server', async (t) => {
     const subgraph = eventsSubgraph()
     const { services } = await composedServices(t, [subgraph])
