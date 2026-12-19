@@ -1035,6 +1035,61 @@ test.describe('subscriptions', () => {
     ])
   })
 
+  test('should resolve a root field that is selected more than once, and the fields a named fragment selects', async (t) => {
+    const book = { id: '1', title: 'The first' }
+    const bookAdded = deferred()
+    const argsAdapter = (partialResults) => ({ ids: partialResults.map(r => r.id) })
+    const services = await createGraphqlServices(t, [
+      {
+        name: 'books',
+        mercurius: {
+          schema: 'type Book { id: ID! title: String } type Query { getBooksByIds(ids: [ID]!): [Book]! } type Subscription { bookAdded: Book }',
+          subscription: true,
+          resolvers: {
+            Query: { getBooksByIds: (_, { ids }) => ids.map(() => book) },
+            Subscription: {
+              bookAdded: { subscribe: async (_, args, context) => { const events = await context.pubsub.subscribe('BOOK_ADDED'); bookAdded.resolve(); return events } }
+            }
+          }
+        },
+        listen: true
+      },
+      {
+        name: 'reviews',
+        mercurius: {
+          schema: 'type Review { id: ID! rating: Int! } type Book { id: ID! reviews: [Review]! } type Query { getReviewBookByIds(ids: [ID]!): [Book]! }',
+          resolvers: { Query: { getReviewBookByIds: (_, { ids }) => ids.map(id => ({ id, reviews: [{ id: 'r1', rating: 5 }] })) } }
+        },
+        listen: true
+      }
+    ])
+    const entities = {
+      books: { Book: { pkey: 'id', resolver: { name: 'getBooksByIds', argsAdapter } } },
+      reviews: { Book: { pkey: 'id', resolver: { name: 'getReviewBookByIds', argsAdapter } } }
+    }
+    const { service } = await createComposerService(t, {
+      compose,
+      options: { subscriptions: true, subgraphs: services.map(s => ({ name: s.name, server: { host: s.host }, entities: entities[s.name] })) },
+      mercurius: { subscription: true }
+    })
+    const host = await service.listen()
+
+    for (const [query, data] of [
+      ['subscription { bookAdded { title reviews { rating } } }', { title: 'The first', reviews: [{ rating: 5 }] }],
+      ['subscription { bookAdded { id title } bookAdded { reviews { rating } } }', { id: '1', title: 'The first', reviews: [{ rating: 5 }] }],
+      ['subscription { bookAdded { ...F } } fragment F on Book { title reviews { rating } }', { title: 'The first', reviews: [{ rating: 5 }] }]
+    ]) {
+      const client = createSubscriptionClient(t, host)
+      const received = take(client.iterate({ query }), 1)
+      const publisher = setInterval(() => services[0].service.graphql.pubsub.publish({ topic: 'BOOK_ADDED', payload: { bookAdded: book } }), 20)
+      try {
+        assert.deepStrictEqual(await withTimeout(received, query), [{ data: { bookAdded: data } }])
+      } finally {
+        clearInterval(publisher)
+      }
+    }
+  })
+
   test.describe('a field more than one subgraph publishes', () => {
     function counterSubgraph (name, enumValues) {
       const subscribed = deferred()
