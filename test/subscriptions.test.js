@@ -651,6 +651,42 @@ test.describe('subscriptions', () => {
     assert.strictEqual(subgraph.messages.filter(m => m.type === 'subscribe').length, 1)
   })
 
+  test('should end the subscription when the events wait for its subscriber more than the queue holds', async (t) => {
+    const subgraph = await protocolSubgraph(t, (message, socket) => {
+      ack(message, socket)
+      if (message.type === 'subscribe') {
+        for (let counter = 1; counter <= 10; counter++) {
+          socket.send(JSON.stringify({ id: message.id, type: 'next', payload: { data: { counter } } }))
+        }
+      }
+    })
+    // the iterator is not taken from until the subgraph has published
+    const events = subscribeToSubgraph({
+      subgraphName: 'events',
+      url: subgraph.url,
+      headers: {},
+      query: 'subscription { counter }',
+      queueSize: 3
+    })
+    await withTimeout((async () => { while (subgraph.messages.filter(m => m.type === 'subscribe').length === 0) { await sleep(10) } })(), 'subscribed')
+    await sleep(200)
+
+    const results = []
+    for (let i = 0; i < 3; i++) { results.push(await events.next()) }
+    assert.deepStrictEqual(results, [1, 2, 3].map(counter => ({ done: false, value: { counter } })))
+    await assert.rejects(events.next(), /subscriber of the subscription to subgraph 'events' is too slow: more than 3 events/)
+    assert.deepStrictEqual(await events.next(), { done: true, value: undefined })
+
+    // the connection to the subgraph is closed with it
+    await withTimeout((async () => { while (subgraph.sockets[0].readyState !== subgraph.sockets[0].CLOSED) { await sleep(10) } })(), 'closed')
+  })
+
+  test('should reject an invalid size of the queue of a subscription', async () => {
+    for (const subscriptionQueueSize of [0, -1, 1.5, '10']) {
+      await assert.rejects(compose({ subscriptionQueueSize }), /subscriptionQueueSize must be a positive integer/)
+    }
+  })
+
   test('should end the subscription of the client when the subgraph is not reachable', async (t) => {
     const { host } = await composedServices(t, [eventsSubgraph()], {
       subgraphs: {
