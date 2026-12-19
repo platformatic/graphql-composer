@@ -4,6 +4,7 @@ const assert = require('node:assert')
 const { test } = require('node:test')
 const { createClient } = require('graphql-ws')
 const { WebSocket } = require('undici')
+const { WebSocketServer } = require('ws')
 
 const { compose } = require('../')
 const { createGraphqlServices, createComposerService } = require('./helper')
@@ -54,6 +55,52 @@ async function take (events, count) {
     if (results.length === count) { break }
   }
   return results
+}
+
+// a subgraph that speaks the graphql-transport-ws protocol as the test says, `onMessage` called with
+// the messages the composer sends and the socket they come in by
+async function protocolSubgraph (t, onMessage) {
+  const server = new WebSocketServer({ port: 0, handleProtocols: () => 'graphql-transport-ws' })
+  const subgraph = { sockets: [], messages: [] }
+  server.on('connection', (socket) => {
+    subgraph.sockets.push(socket)
+    socket.on('message', (raw) => {
+      const message = JSON.parse(raw.toString())
+      subgraph.messages.push(message)
+      onMessage(message, socket, subgraph)
+    })
+  })
+  await new Promise(resolve => server.on('listening', resolve))
+  t.after(() => {
+    for (const socket of server.clients) { socket.terminate() }
+    server.close()
+  })
+  subgraph.url = `ws://127.0.0.1:${server.address().port}/graphql`
+  return subgraph
+}
+
+// the composer service of a subgraph reached at `subscriptionUrl`, and a client of it
+async function composedProtocolSubgraph (t, subgraph, options = {}) {
+  const { service } = await createComposerService(t, {
+    compose,
+    options: {
+      subscriptions: true,
+      ...options,
+      subgraphs: [{
+        name: 'events',
+        sdl: eventsSchema,
+        server: { host: 'http://127.0.0.1:1', subscriptionUrl: subgraph.url }
+      }]
+    },
+    mercurius: { subscription: true }
+  })
+  return createSubscriptionClient(t, await service.listen())
+}
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+
+function ack (message, socket) {
+  if (message.type === 'connection_init') { socket.send(JSON.stringify({ type: 'connection_ack' })) }
 }
 
 const eventsSchema = `
@@ -547,6 +594,24 @@ test.describe('subscriptions', () => {
       assert.match(errors[0].message, /subscription to subgraph 'events' was closed/)
       return true
     })
+  })
+
+  test('should end the subscription of the client when the subgraph closes the connection normally', async (t) => {
+    const subgraph = await protocolSubgraph(t, (message, socket) => {
+      ack(message, socket)
+      if (message.type === 'subscribe') { setTimeout(() => socket.close(1000, 'bye'), 20) }
+    })
+    const client = await composedProtocolSubgraph(t, subgraph)
+
+    await assert.rejects(withTimeout(take(client.iterate({ query: 'subscription { counter }' }), 1), 'the error'), (errors) => {
+      assert.match(errors[0].message, /subscription to subgraph 'events' was closed \(code 1000\) bye/)
+      return true
+    })
+
+    // and it is not subscribed again
+    await sleep(200)
+    assert.strictEqual(subgraph.sockets.length, 1)
+    assert.strictEqual(subgraph.messages.filter(m => m.type === 'subscribe').length, 1)
   })
 
   test('should end the subscription of the client when the subgraph is not reachable', async (t) => {
