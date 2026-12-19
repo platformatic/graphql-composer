@@ -181,12 +181,29 @@ test.describe('subscriptions', () => {
     assert.strictEqual(off.toSchema().__schema.subscriptionType, undefined)
     assert.strictEqual(off.resolvers.Subscription, undefined)
     assert.deepStrictEqual(Array.from(off.subscriptionSubgraphs), [])
+    // and nothing of it is in the schema, whichever the root types of the subgraph are named
+    assert.strictEqual(off.types.Subscription, undefined)
+    assert.doesNotMatch(off.toSdl(), /Subscription/)
+    assert.match(off.toSdl(), /type Query/)
 
     const on = await compose({ ...options, subscriptions: true })
     assert.deepStrictEqual(on.toSchema().__schema.subscriptionType, { name: 'Subscription' })
     assert.deepStrictEqual(Object.keys(on.resolvers.Subscription), ['onEvent', 'counter'])
     assert.deepStrictEqual(Array.from(on.subscriptionSubgraphs), ['events'])
     assert.match(on.toSdl(), /type Subscription \{\n {2}onEvent\(topic: String!\): Event!\n {2}counter: Int\n\}/)
+  })
+
+  test('should leave a Subscription type of another name out too unless the option is set', async (t) => {
+    const services = await createGraphqlServices(t, [{
+      name: 'events',
+      mercurius: { schema: 'schema { query: Query subscription: Events } type Query { ping: String } type Events { tick: Int }', subscription: true },
+      listen: true
+    }])
+
+    const composer = await compose({ subgraphs: [{ name: 'events', server: { host: services[0].host } }] })
+
+    assert.doesNotMatch(composer.toSdl(), /Events|tick/)
+    assert.strictEqual(composer.toSchema().__schema.subscriptionType, undefined)
   })
 
   test('should merge the Subscription types of more than one subgraph', async (t) => {
