@@ -265,14 +265,35 @@ test.describe('subscriptions', () => {
     assert.deepStrictEqual(await withTimeout(received, 'events'), [{ data: { counter: 7 } }])
   })
 
-  test('should refuse to subscribe to a root field of a non-null scalar type', async (t) => {
-    const { host } = await composedServices(t, [eventsSubgraph({ schema: eventsSchema.replace('counter: Int', 'counter: Int!') })])
-    const client = createSubscriptionClient(t, host)
+  test('should subscribe to a root field of any scalar or enum type, wrapped or not', async (t) => {
+    const values = { count: 1, countNonNull: 2, counts: [3, 4], status: 'UP', statusNonNull: 'DOWN' }
+    const { services, host } = await composedServices(t, [{
+      name: 'kinds',
+      mercurius: {
+        schema: `
+          enum Status { UP DOWN }
+          type Query { ping: String }
+          type Subscription { count: Int countNonNull: Int! counts: [Int] status: Status statusNonNull: Status! }`,
+        subscription: true,
+        resolvers: {
+          Subscription: Object.fromEntries(Object.keys(values).map(name =>
+            [name, { subscribe: (_, args, context) => context.pubsub.subscribe(name) }]))
+        }
+      },
+      listen: true
+    }])
 
-    await assert.rejects(withTimeout(take(client.iterate({ query: 'subscription { counter }' }), 1), 'the error'), (errors) => {
-      assert.match(errors[0].message, /Cannot subscribe to Subscription\.counter/)
-      return true
-    })
+    for (const name of Object.keys(values)) {
+      const client = createSubscriptionClient(t, host)
+      const received = take(client.iterate({ query: `subscription { ${name} }` }), 1)
+      // the subscription is made when the client has been answered, publish until it is
+      const publisher = setInterval(() => services[0].service.graphql.pubsub.publish({ topic: name, payload: { [name]: values[name] } }), 20)
+      try {
+        assert.deepStrictEqual(await withTimeout(received, name), [{ data: { [name]: values[name] } }])
+      } finally {
+        clearInterval(publisher)
+      }
+    }
   })
 
   test('should pass the events of a subscription of a subgraph through', async (t) => {

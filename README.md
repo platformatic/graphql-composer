@@ -262,7 +262,7 @@ The `resolvers` of a `Subscription` field are a `subscribe` and a `resolve` func
 
 The composer does not need the subgraphs to publish subscriptions: a subgraph without a `Subscription` type is composed as before. `composer.subscriptionSubgraphs` is the set of the names of those that publish a `Subscription` field, for a server that needs to know whether it can reach them over WebSocket.
 
-A `Subscription` field that more than one subgraph publishes is resolved by `onConflict` as a `Query` or a `Mutation` field is, `'route'` included: the argument selects the subgraph that is subscribed to. A subscription field of a non-null scalar type, as `counter: Int!`, is not supported as a root field of a query is not: declare it as `counter: Int`.
+A `Subscription` field that more than one subgraph publishes is resolved by `onConflict` as a `Query` or a `Mutation` field is, `'route'` included: the argument selects the subgraph that is subscribed to. A root field of a scalar or an enum type is subscribed to, or queried, whether it is nullable, non-null or a list of them.
 
 ## API
 
