@@ -296,6 +296,46 @@ test.describe('subscriptions', () => {
     ])
   })
 
+  test('should plan a subscription once, when nothing of another subgraph is asked for each event', async (t) => {
+    const { services, composer, host } = await composedServices(t, [eventsSubgraph()])
+    const planned = []
+    const collectQueries = composer.collectQueries
+    composer.collectQueries = function (...args) {
+      planned.push(args[0].fieldSrc.name)
+      return collectQueries.apply(this, args)
+    }
+    const client = createSubscriptionClient(t, host)
+
+    const received = take(client.iterate({ query: 'subscription { counter }' }), 3)
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    for (const counter of [1, 2, 3]) {
+      services[0].service.graphql.pubsub.publish({ topic: 'COUNTER', payload: { counter } })
+    }
+
+    assert.deepStrictEqual(await withTimeout(received, 'events'), [1, 2, 3].map(counter => ({ data: { counter } })))
+    // when it was subscribed to, and for no event
+    assert.deepStrictEqual(planned, ['counter'])
+  })
+
+  test('should compute the types and the fields of a subgraph once', async (t) => {
+    const services = await createGraphqlServices(t, [eventsSubgraph()])
+    const composer = await compose({ subscriptions: true, subgraphs: [{ name: 'events', server: { host: services[0].host } }] })
+
+    assert.strictEqual(composer.getTypes('events'), composer.getTypes('events'))
+    assert.strictEqual(composer.getFields('events'), composer.getFields('events'))
+    assert.ok(composer.getFields('events')['Subscription.counter'])
+
+    // until a type or a field is added
+    const types = composer.getTypes('events')
+    const fields = composer.getFields('events')
+    composer.addType('Extra', 'events', { name: 'Extra', kind: 'OBJECT', fields: [] })
+    composer.addField('Extra', { name: 'extra', type: { kind: 'SCALAR', name: 'String' } }, 'events', composer.types.Extra.events)
+    assert.notStrictEqual(composer.getTypes('events'), types)
+    assert.notStrictEqual(composer.getFields('events'), fields)
+    assert.ok(composer.getTypes('events').Extra)
+    assert.ok(composer.getFields('events')['Extra.extra'])
+  })
+
   test('should send the subscription to the subgraph with the arguments and the selection of the client', async (t) => {
     const calls = []
     const { services, host } = await composedServices(t, [eventsSubgraph({ onSubscribe: ({ topic }) => calls.push(topic) })])
