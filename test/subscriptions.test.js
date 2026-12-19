@@ -8,6 +8,7 @@ const { WebSocket } = require('undici')
 const { compose } = require('../')
 const { createGraphqlServices, createComposerService } = require('./helper')
 const { withoutConnectionHeaders } = require('../lib/subscription')
+const { headersOfRawHeaders } = require('../lib/headers')
 
 const TIMEOUT = 5000
 
@@ -279,6 +280,72 @@ test.describe('subscriptions', () => {
     assert.strictEqual(seen[0].host, services[0].host.replace('http://', ''))
     assert.strictEqual(seen[0].upgrade.toLowerCase(), 'websocket')
     assert.strictEqual(seen[0]['sec-websocket-protocol'], 'graphql-transport-ws')
+  })
+
+  test('should send only the headers of the upgrade request of the client to the subgraph', async (t) => {
+    const seen = []
+    const { services, host } = await composedServices(t, [eventsSubgraph({
+      onSubscribe: ({ context }) => seen.push(context.request.headers)
+    })])
+    const client = createSubscriptionClient(t, host, {
+      headers: { 'x-principal': 'user:alice' },
+      // what Mercurius adds to the headers of the request, that is not a header of it
+      connectionParams: { 'x-principal': 'user:admin', 'X-Principal': 'user:admin', 'x-role': 'admin' }
+    })
+
+    const received = take(client.iterate({ query: 'subscription { onEvent(topic: "t") { id } }' }), 1)
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'EVENT.t', payload: { onEvent: { id: '1' } } })
+    await withTimeout(received, 'events')
+
+    assert.strictEqual(seen.length, 1)
+    assert.strictEqual(seen[0]['x-principal'], 'user:alice')
+    assert.strictEqual(seen[0]['x-role'], undefined)
+  })
+
+  test('should not set a header of the subgraph from the connection params of the client', async (t) => {
+    const seen = []
+    const { services, host } = await composedServices(t, [eventsSubgraph({
+      onSubscribe: ({ context }) => seen.push(context.request.headers['x-principal'])
+    })])
+    // the upgrade request has no x-principal
+    const client = createSubscriptionClient(t, host, { connectionParams: { 'x-principal': 'user:admin' } })
+
+    const received = take(client.iterate({ query: 'subscription { onEvent(topic: "t") { id } }' }), 1)
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'EVENT.t', payload: { onEvent: { id: '1' } } })
+    await withTimeout(received, 'events')
+
+    assert.deepStrictEqual(seen, [undefined])
+  })
+
+  test('should subscribe whatever the connection params of the client are', async (t) => {
+    const { services, host } = await composedServices(t, [eventsSubgraph()])
+    const client = createSubscriptionClient(t, host, {
+      // none of these is a legal header
+      connectionParams: { 'bad header': 'x', 'x-ok': 'line1\nline2', displayName: 'Zoë ☃' }
+    })
+
+    const received = take(client.iterate({ query: 'subscription { onEvent(topic: "t") { id } }' }), 1)
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'EVENT.t', payload: { onEvent: { id: '1' } } })
+    assert.deepStrictEqual(await withTimeout(received, 'events'), [{ data: { onEvent: { id: '1' } } }])
+  })
+
+  test('should read the headers of a request as they were received', () => {
+    assert.deepStrictEqual(headersOfRawHeaders([
+      'Host', 'gateway.example.com',
+      'X-Principal', 'user:alice',
+      'Cookie', 'a=1',
+      'cookie', 'b=2',
+      'X-Many', 'one',
+      'x-many', 'two'
+    ]), {
+      host: 'gateway.example.com',
+      'x-principal': 'user:alice',
+      cookie: 'a=1; b=2',
+      'x-many': 'one, two'
+    })
   })
 
   test('should not send the handshake headers of the client to the subgraph', () => {
