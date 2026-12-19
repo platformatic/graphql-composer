@@ -1,0 +1,719 @@
+'use strict'
+
+const assert = require('node:assert')
+const { test } = require('node:test')
+const { createClient } = require('graphql-ws')
+const { WebSocket } = require('undici')
+
+const { compose } = require('../')
+const { createGraphqlServices, createComposerService } = require('./helper')
+const { withoutConnectionHeaders } = require('../lib/subscription')
+
+const TIMEOUT = 5000
+
+function withTimeout (promise, what) {
+  let timer
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`timeout: ${what}`)), TIMEOUT)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
+function deferred () {
+  const d = {}
+  d.promise = new Promise((resolve, reject) => {
+    d.resolve = resolve
+    d.reject = reject
+  })
+  return d
+}
+
+// a graphql-ws client of a service that listens, opening its connection with `headers`
+function createSubscriptionClient (t, host, { headers = {}, connectionParams } = {}) {
+  const client = createClient({
+    url: host.replace('http', 'ws') + '/graphql',
+    lazy: true,
+    retryAttempts: 0,
+    connectionParams,
+    webSocketImpl: class extends WebSocket {
+      constructor (url, protocols) {
+        super(url, { protocols, headers })
+      }
+    }
+  })
+  t.after(() => client.dispose())
+  return client
+}
+
+// the first `count` results of a subscription
+async function take (events, count) {
+  const results = []
+  for await (const result of events) {
+    results.push(result)
+    if (results.length === count) { break }
+  }
+  return results
+}
+
+const eventsSchema = `
+  type Event {
+    id: ID!
+    name: String
+  }
+
+  type Query {
+    ping: String
+  }
+
+  type Subscription {
+    onEvent(topic: String!): Event!
+    counter: Int
+  }
+`
+
+// a subgraph that publishes the events of the topic a subscription asks for
+function eventsSubgraph ({ name = 'events', onSubscribe, schema = eventsSchema } = {}) {
+  const subscribed = deferred()
+  return {
+    name,
+    subscribed,
+    mercurius: {
+      schema,
+      subscription: true,
+      resolvers: {
+        Query: { ping: () => 'pong' },
+        Subscription: {
+          onEvent: {
+            subscribe: async (_, { topic }, context) => {
+              onSubscribe?.({ topic, context })
+              const events = await context.pubsub.subscribe(`EVENT.${topic}`)
+              subscribed.resolve()
+              return events
+            }
+          },
+          counter: {
+            subscribe: async (_, args, context) => {
+              const events = await context.pubsub.subscribe('COUNTER')
+              subscribed.resolve()
+              return events
+            }
+          }
+        }
+      }
+    },
+    listen: true
+  }
+}
+
+async function composedServices (t, configs, options = {}) {
+  const services = await createGraphqlServices(t, configs)
+  const { composer, service } = await createComposerService(t, {
+    compose,
+    options: {
+      subscriptions: true,
+      ...options,
+      subgraphs: services.map(s => ({
+        name: s.name,
+        server: { host: s.host },
+        ...options.subgraphs?.[s.name]
+      }))
+    },
+    mercurius: { subscription: true }
+  })
+  const host = await service.listen()
+  return { services, composer, service, host }
+}
+
+test.describe('subscriptions', () => {
+  test('should not compose the Subscription type of the subgraphs unless the option is set', async (t) => {
+    const services = await createGraphqlServices(t, [eventsSubgraph()])
+    const options = { subgraphs: [{ name: 'events', server: { host: services[0].host } }] }
+
+    const off = await compose(options)
+    assert.strictEqual(off.toSchema().__schema.subscriptionType, undefined)
+    assert.strictEqual(off.resolvers.Subscription, undefined)
+    assert.deepStrictEqual(Array.from(off.subscriptionSubgraphs), [])
+
+    const on = await compose({ ...options, subscriptions: true })
+    assert.deepStrictEqual(on.toSchema().__schema.subscriptionType, { name: 'Subscription' })
+    assert.deepStrictEqual(Object.keys(on.resolvers.Subscription), ['onEvent', 'counter'])
+    assert.deepStrictEqual(Array.from(on.subscriptionSubgraphs), ['events'])
+    assert.match(on.toSdl(), /type Subscription \{\n {2}onEvent\(topic: String!\): Event!\n {2}counter: Int\n\}/)
+  })
+
+  test('should merge the Subscription types of more than one subgraph', async (t) => {
+    const services = await createGraphqlServices(t, [
+      eventsSubgraph(),
+      {
+        name: 'clock',
+        mercurius: {
+          schema: 'type Query { time: String } type Subscription { tick: Int }',
+          subscription: true,
+          resolvers: { Query: { time: () => 'now' } }
+        },
+        listen: true
+      }
+    ])
+
+    const composer = await compose({
+      subscriptions: true,
+      subgraphs: services.map(s => ({ name: s.name, server: { host: s.host } }))
+    })
+
+    assert.match(composer.toSdl(), /type Subscription \{\n {2}onEvent\(topic: String!\): Event!\n {2}counter: Int\n {2}tick: Int\n\}/)
+    assert.deepStrictEqual(Array.from(composer.subscriptionSubgraphs), ['events', 'clock'])
+  })
+
+  test('should name the Subscription type of the supergraph', async (t) => {
+    const services = await createGraphqlServices(t, [{
+      name: 'events',
+      mercurius: { schema: 'schema { query: Query subscription: Events } type Query { ping: String } type Events { tick: Int }', subscription: true },
+      listen: true
+    }])
+
+    const composer = await compose({
+      subscriptions: true,
+      subscriptionTypeName: 'Events',
+      subgraphs: [{ name: 'events', server: { host: services[0].host } }]
+    })
+
+    assert.deepStrictEqual(composer.toSchema().__schema.subscriptionType, { name: 'Events' })
+  })
+
+  test('should refuse to subscribe to a root field of a non-null scalar type', async (t) => {
+    const { host } = await composedServices(t, [eventsSubgraph({ schema: eventsSchema.replace('counter: Int', 'counter: Int!') })])
+    const client = createSubscriptionClient(t, host)
+
+    await assert.rejects(withTimeout(take(client.iterate({ query: 'subscription { counter }' }), 1), 'the error'), (errors) => {
+      assert.match(errors[0].message, /Cannot subscribe to Subscription\.counter/)
+      return true
+    })
+  })
+
+  test('should pass the events of a subscription of a subgraph through', async (t) => {
+    const { services, host } = await composedServices(t, [eventsSubgraph()])
+    const client = createSubscriptionClient(t, host)
+
+    const events = client.iterate({
+      query: 'subscription OnEvent ($topic: String!) { onEvent(topic: $topic) { id name } }',
+      variables: { topic: 'books' }
+    })
+    const received = take(events, 2)
+
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'EVENT.books', payload: { onEvent: { id: '1', name: 'first' } } })
+    services[0].service.graphql.pubsub.publish({ topic: 'EVENT.other', payload: { onEvent: { id: '9', name: 'not this topic' } } })
+    services[0].service.graphql.pubsub.publish({ topic: 'EVENT.books', payload: { onEvent: { id: '2', name: 'second' } } })
+
+    assert.deepStrictEqual(await withTimeout(received, 'events'), [
+      { data: { onEvent: { id: '1', name: 'first' } } },
+      { data: { onEvent: { id: '2', name: 'second' } } }
+    ])
+  })
+
+  test('should send the subscription to the subgraph with the arguments and the selection of the client', async (t) => {
+    const calls = []
+    const { services, host } = await composedServices(t, [eventsSubgraph({ onSubscribe: ({ topic }) => calls.push(topic) })])
+    const client = createSubscriptionClient(t, host)
+
+    const events = client.iterate({ query: 'subscription { renamed: onEvent(topic: "poems") { name } }' })
+    const received = take(events, 1)
+
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({
+      topic: 'EVENT.poems',
+      payload: { onEvent: { id: '1', name: 'haiku' } }
+    })
+
+    // the alias is the client's, the subgraph is asked of the field
+    assert.deepStrictEqual(await withTimeout(received, 'events'), [{ data: { renamed: { name: 'haiku' } } }])
+    assert.deepStrictEqual(calls, ['poems'])
+  })
+
+  test('should subscribe to a field of a scalar type', async (t) => {
+    const { services, host } = await composedServices(t, [eventsSubgraph()])
+    const client = createSubscriptionClient(t, host)
+
+    const received = take(client.iterate({ query: 'subscription { counter }' }), 2)
+
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'COUNTER', payload: { counter: 1 } })
+    services[0].service.graphql.pubsub.publish({ topic: 'COUNTER', payload: { counter: 2 } })
+
+    assert.deepStrictEqual(await withTimeout(received, 'events'), [
+      { data: { counter: 1 } },
+      { data: { counter: 2 } }
+    ])
+  })
+
+  test('should still resolve queries of the subgraphs over HTTP', async (t) => {
+    const { host } = await composedServices(t, [eventsSubgraph()])
+
+    const response = await fetch(`${host}/graphql`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: '{ ping }' })
+    })
+    assert.deepStrictEqual(await response.json(), { data: { ping: 'pong' } })
+  })
+
+  test('should send the headers of the request of the client to the subgraph', async (t) => {
+    const seen = []
+    const { services, host } = await composedServices(t, [eventsSubgraph({
+      onSubscribe: ({ context }) => seen.push(context.request.headers)
+    })])
+    const client = createSubscriptionClient(t, host, {
+      headers: { 'x-principal': 'user:alice', authorization: 'Bearer token', cookie: 'access_token=abc' }
+    })
+
+    const received = take(client.iterate({ query: 'subscription { onEvent(topic: "t") { id } }' }), 1)
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'EVENT.t', payload: { onEvent: { id: '1' } } })
+    await withTimeout(received, 'events')
+
+    assert.strictEqual(seen.length, 1)
+    assert.strictEqual(seen[0]['x-principal'], 'user:alice')
+    assert.strictEqual(seen[0].authorization, 'Bearer token')
+    assert.strictEqual(seen[0].cookie, 'access_token=abc')
+    // the handshake is the composer's own, not the client's
+    assert.strictEqual(seen[0].host, services[0].host.replace('http://', ''))
+    assert.strictEqual(seen[0].upgrade.toLowerCase(), 'websocket')
+    assert.strictEqual(seen[0]['sec-websocket-protocol'], 'graphql-transport-ws')
+  })
+
+  test('should not send the handshake headers of the client to the subgraph', () => {
+    assert.deepStrictEqual(withoutConnectionHeaders({
+      host: 'gateway.example.com',
+      connection: 'Upgrade',
+      upgrade: 'websocket',
+      'content-type': 'application/json',
+      'content-length': '12',
+      'Sec-WebSocket-Key': 'key',
+      'sec-websocket-version': '13',
+      'sec-websocket-protocol': 'graphql-transport-ws',
+      'transfer-encoding': 'chunked',
+      'x-principal': 'user:alice',
+      origin: 'https://example.com'
+    }), {
+      'x-principal': 'user:alice',
+      origin: 'https://example.com'
+    })
+  })
+
+  test('should close the subscription to the subgraph when the client unsubscribes', async (t) => {
+    const closed = deferred()
+    const subscribed = deferred()
+    const { host } = await composedServices(t, [{
+      name: 'events',
+      mercurius: {
+        schema: eventsSchema,
+        subscription: true,
+        resolvers: {
+          Subscription: {
+            counter: {
+              subscribe: async () => {
+                subscribed.resolve()
+                return {
+                  [Symbol.asyncIterator] () { return this },
+                  next: () => new Promise(() => {}),
+                  return: async () => {
+                    closed.resolve()
+                    return { done: true, value: undefined }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      listen: true
+    }])
+    const client = createSubscriptionClient(t, host)
+
+    const events = client.iterate({ query: 'subscription { counter }' })
+    // no event is published: the iterator is closed while it waits for the next one
+    const pending = events.next()
+    await withTimeout(subscribed.promise, 'subscribed')
+
+    await events.return()
+    await withTimeout(closed.promise, 'closed')
+    await pending
+  })
+
+  test('should close the subscription to the subgraph when the client disconnects', async (t) => {
+    const closed = deferred()
+    const subscribed = deferred()
+    const { host } = await composedServices(t, [{
+      name: 'events',
+      mercurius: {
+        schema: eventsSchema,
+        subscription: true,
+        resolvers: {
+          Subscription: {
+            counter: {
+              subscribe: async () => {
+                subscribed.resolve()
+                return {
+                  [Symbol.asyncIterator] () { return this },
+                  next: () => new Promise(() => {}),
+                  return: async () => {
+                    closed.resolve()
+                    return { done: true, value: undefined }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      listen: true
+    }])
+    const client = createSubscriptionClient(t, host)
+
+    client.iterate({ query: 'subscription { counter }' }).next().catch(() => {})
+    await withTimeout(subscribed.promise, 'subscribed')
+
+    await client.dispose()
+    await withTimeout(closed.promise, 'closed')
+  })
+
+  test('should end the subscription of the client with the error of the subgraph', async (t) => {
+    const { services, host } = await composedServices(t, [{
+      name: 'events',
+      mercurius: {
+        schema: eventsSchema,
+        subscription: true,
+        resolvers: {
+          Subscription: {
+            counter: {
+              subscribe: async function * () {
+                yield { counter: 1 }
+                throw new Error('the counter broke')
+              }
+            }
+          }
+        }
+      },
+      listen: true
+    }])
+    assert.ok(services)
+    const client = createSubscriptionClient(t, host)
+
+    const results = []
+    await assert.rejects(async () => {
+      for await (const result of client.iterate({ query: 'subscription { counter }' })) {
+        results.push(result)
+      }
+    }, (errors) => {
+      assert.match(errors[0].message, /the counter broke/)
+      return true
+    })
+    assert.deepStrictEqual(results, [{ data: { counter: 1 } }])
+  })
+
+  test('should end the subscription of the client when the subgraph completes it', async (t) => {
+    const { host } = await composedServices(t, [{
+      name: 'events',
+      mercurius: {
+        schema: eventsSchema,
+        subscription: true,
+        resolvers: {
+          Subscription: {
+            counter: {
+              subscribe: async function * () {
+                yield { counter: 1 }
+                yield { counter: 2 }
+              }
+            }
+          }
+        }
+      },
+      listen: true
+    }])
+    const client = createSubscriptionClient(t, host)
+
+    const results = []
+    for await (const result of client.iterate({ query: 'subscription { counter }' })) {
+      results.push(result)
+    }
+    assert.deepStrictEqual(results, [{ data: { counter: 1 } }, { data: { counter: 2 } }])
+  })
+
+  test('should end the subscription of the client when the subgraph closes the connection', async (t) => {
+    const { services, host } = await composedServices(t, [eventsSubgraph()])
+    const client = createSubscriptionClient(t, host)
+
+    const events = client.iterate({ query: 'subscription { counter }' })
+    const first = events.next()
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'COUNTER', payload: { counter: 1 } })
+    assert.deepStrictEqual((await withTimeout(first, 'first event')).value, { data: { counter: 1 } })
+
+    // the sockets of the subgraph are closed as its server is
+    const next = events.next()
+    await services[0].service.close()
+
+    await assert.rejects(withTimeout(next, 'the end of the subscription'), (errors) => {
+      assert.match(errors[0].message, /subscription to subgraph 'events' was closed/)
+      return true
+    })
+  })
+
+  test('should end the subscription of the client when the subgraph is not reachable', async (t) => {
+    const { host } = await composedServices(t, [eventsSubgraph()], {
+      subgraphs: {
+        events: {
+          // the schema is known, the subgraph is not there to subscribe to
+          sdl: eventsSchema,
+          server: { host: 'http://127.0.0.1:1' }
+        }
+      }
+    })
+    const client = createSubscriptionClient(t, host)
+
+    await assert.rejects(withTimeout(take(client.iterate({ query: 'subscription { counter }' }), 1), 'the error'), (errors) => {
+      assert.match(errors[0].message, /subscription to subgraph 'events' could not be opened/)
+      return true
+    })
+  })
+
+  test('should end the subscription of the client when the subgraph refuses the connection', async (t) => {
+    const subgraph = eventsSubgraph()
+    subgraph.mercurius.subscription = { verifyClient: (info, next) => next(false, 401, 'Unauthorized') }
+    const { host } = await composedServices(t, [subgraph])
+    const client = createSubscriptionClient(t, host)
+
+    await assert.rejects(withTimeout(take(client.iterate({ query: 'subscription { counter }' }), 1), 'the error'), (errors) => {
+      assert.match(errors[0].message, /subscription to subgraph 'events' could not be opened/)
+      return true
+    })
+  })
+
+  test('should open the subscription at the URL the server option gives', async (t) => {
+    const urls = []
+    const subgraph = eventsSubgraph()
+    const { services } = await composedServices(t, [subgraph])
+    const wsUrl = services[0].host.replace('http', 'ws') + '/graphql'
+    const { service: gateway } = await createComposerService(t, {
+      compose,
+      options: {
+        subscriptions: true,
+        subgraphs: [{
+          name: 'events',
+          // the host is not where the subgraph is reached over WebSocket
+          server: { host: 'http://127.0.0.1:1', subscriptionUrl: () => { urls.push(wsUrl); return wsUrl } },
+          sdl: 'type Query { ping: String } type Subscription { counter: Int }'
+        }]
+      },
+      mercurius: { subscription: true }
+    })
+    const gatewayHost = await gateway.listen()
+    const client = createSubscriptionClient(t, gatewayHost)
+
+    const received = take(client.iterate({ query: 'subscription { counter }' }), 1)
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'COUNTER', payload: { counter: 7 } })
+
+    assert.deepStrictEqual(await withTimeout(received, 'events'), [{ data: { counter: 7 } }])
+    assert.deepStrictEqual(urls, [wsUrl])
+  })
+
+  test('should derive the WebSocket URL of a subgraph of its server', async (t) => {
+    const subgraph = eventsSubgraph()
+    const { services } = await composedServices(t, [subgraph])
+    const { subscriptionUrl } = require('../lib/subscription')
+
+    assert.strictEqual(await subscriptionUrl({ host: services[0].host, graphqlEndpoint: '/graphql' }), services[0].host.replace('http', 'ws') + '/graphql')
+    assert.strictEqual(await subscriptionUrl({ host: 'https://subgraph.example.com', graphqlEndpoint: '/api/graphql' }), 'wss://subgraph.example.com/api/graphql')
+  })
+
+  test('should reject invalid subscription options', async () => {
+    await assert.rejects(compose({ subscriptions: 'yes' }), /subscriptions must be a boolean/)
+    await assert.rejects(compose({ subscriptionTypeName: 1 }), /subscriptionTypeName must be a string/)
+    await assert.rejects(
+      compose({ subgraphs: [{ name: 'events', server: { host: 'http://127.0.0.1:1', subscriptionUrl: 1 } }] }),
+      /subgraphs\[events\]\.server\.subscriptionUrl must be a string/
+    )
+  })
+
+  test('should resolve the fields of an entity of another subgraph for each event', async (t) => {
+    const books = {
+      1: { id: '1', title: 'The first' },
+      2: { id: '2', title: 'The second' }
+    }
+    const reviews = {
+      1: [{ id: 'r1', rating: 5 }],
+      2: [{ id: 'r2', rating: 1 }, { id: 'r3', rating: 3 }]
+    }
+    const bookAdded = deferred()
+    const services = await createGraphqlServices(t, [
+      {
+        name: 'books',
+        mercurius: {
+          schema: `
+            type Book { id: ID! title: String }
+            type Query { getBooksByIds(ids: [ID]!): [Book]! }
+            type Subscription { bookAdded: Book! }
+          `,
+          subscription: true,
+          resolvers: {
+            Query: { getBooksByIds: (_, { ids }) => ids.map(id => books[id]) },
+            Subscription: {
+              bookAdded: {
+                subscribe: async (_, args, context) => {
+                  const events = await context.pubsub.subscribe('BOOK_ADDED')
+                  bookAdded.resolve()
+                  return events
+                }
+              }
+            }
+          }
+        },
+        listen: true
+      },
+      {
+        name: 'reviews',
+        mercurius: {
+          schema: `
+            type Review { id: ID! rating: Int! }
+            type Book { id: ID! reviews: [Review]! }
+            type Query { getReviewBookByIds(ids: [ID]!): [Book]! }
+          `,
+          resolvers: {
+            Query: { getReviewBookByIds: (_, { ids }) => ids.map(id => ({ id, reviews: reviews[id] })) }
+          }
+        },
+        listen: true
+      }
+    ])
+    const entities = {
+      books: {
+        Book: {
+          pkey: 'id',
+          resolver: { name: 'getBooksByIds', argsAdapter: (partialResults) => ({ ids: partialResults.map(r => r.id) }) }
+        }
+      },
+      reviews: {
+        Book: {
+          pkey: 'id',
+          resolver: { name: 'getReviewBookByIds', argsAdapter: (partialResults) => ({ ids: partialResults.map(r => r.id) }) }
+        }
+      }
+    }
+    const { service } = await createComposerService(t, {
+      compose,
+      options: {
+        subscriptions: true,
+        subgraphs: services.map(s => ({ name: s.name, server: { host: s.host }, entities: entities[s.name] }))
+      },
+      mercurius: { subscription: true }
+    })
+    const host = await service.listen()
+    const client = createSubscriptionClient(t, host)
+
+    const received = take(client.iterate({ query: 'subscription { bookAdded { id title reviews { rating } } }' }), 2)
+    await withTimeout(bookAdded.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'BOOK_ADDED', payload: { bookAdded: books[1] } })
+    services[0].service.graphql.pubsub.publish({ topic: 'BOOK_ADDED', payload: { bookAdded: books[2] } })
+
+    assert.deepStrictEqual(await withTimeout(received, 'events'), [
+      { data: { bookAdded: { id: '1', title: 'The first', reviews: [{ rating: 5 }] } } },
+      { data: { bookAdded: { id: '2', title: 'The second', reviews: [{ rating: 1 }, { rating: 3 }] } } }
+    ])
+  })
+
+  test.describe('a field more than one subgraph publishes', () => {
+    function counterSubgraph (name, enumValues) {
+      const subscribed = deferred()
+      return {
+        name,
+        subscribed,
+        mercurius: {
+          schema: `
+            enum Source { ${enumValues.join(' ')} }
+            type Query { ${name}: String }
+            type Subscription { tick(source: Source!): String }
+          `,
+          subscription: true,
+          resolvers: {
+            Query: { [name]: () => name },
+            Subscription: {
+              tick: {
+                subscribe: async (_, args, context) => {
+                  const events = await context.pubsub.subscribe(`TICK.${name}`)
+                  subscribed.resolve()
+                  return events
+                }
+              }
+            }
+          }
+        },
+        listen: true
+      }
+    }
+
+    test('should subscribe to the subgraph that onConflict chooses', async (t) => {
+      for (const [onConflict, winner] of [['first', 'one'], ['last', 'two']]) {
+        const subgraphs = { one: counterSubgraph('one', ['A']), two: counterSubgraph('two', ['A']) }
+        const { services, host } = await composedServices(t, [subgraphs.one, subgraphs.two], { onConflict })
+        const client = createSubscriptionClient(t, host)
+
+        const received = take(client.iterate({ query: 'subscription { tick(source: A) }' }), 1)
+        await withTimeout(subgraphs[winner].subscribed.promise, `subscribed to ${winner}`)
+        const service = services.find(s => s.name === winner).service
+        service.graphql.pubsub.publish({ topic: `TICK.${winner}`, payload: { tick: winner } })
+
+        assert.deepStrictEqual(await withTimeout(received, 'events'), [{ data: { tick: winner } }], onConflict)
+      }
+    })
+
+    test('should subscribe to the subgraph that declares the value of the routing argument', async (t) => {
+      const subgraphs = { one: counterSubgraph('one', ['ONE']), two: counterSubgraph('two', ['TWO']) }
+      const { services, host } = await composedServices(t, [subgraphs.one, subgraphs.two], { onConflict: 'route' })
+      const client = createSubscriptionClient(t, host)
+
+      const received = take(client.iterate({ query: 'subscription { tick(source: TWO) }' }), 1)
+      await withTimeout(subgraphs.two.subscribed.promise, 'subscribed to two')
+      services.find(s => s.name === 'two').service.graphql.pubsub.publish({ topic: 'TICK.two', payload: { tick: 'two' } })
+
+      assert.deepStrictEqual(await withTimeout(received, 'events'), [{ data: { tick: 'two' } }])
+    })
+  })
+
+  test('should close the subscription to the subgraph when the composer service closes', async (t) => {
+    const closed = deferred()
+    const subscribed = deferred()
+    const { service, host } = await composedServices(t, [{
+      name: 'events',
+      mercurius: {
+        schema: eventsSchema,
+        subscription: true,
+        resolvers: {
+          Subscription: {
+            counter: {
+              subscribe: async () => {
+                subscribed.resolve()
+                return {
+                  [Symbol.asyncIterator] () { return this },
+                  next: () => new Promise(() => {}),
+                  return: async () => {
+                    closed.resolve()
+                    return { done: true, value: undefined }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      listen: true
+    }])
+    const client = createSubscriptionClient(t, host)
+
+    client.iterate({ query: 'subscription { counter }' }).next().catch(() => {})
+    await withTimeout(subscribed.promise, 'subscribed')
+
+    await service.close()
+    await withTimeout(closed.promise, 'closed')
+  })
+})

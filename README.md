@@ -228,6 +228,40 @@ Composition fails, rather than picking a subgraph silently, when a shared root f
 - more than one enum argument could route the field
 - a subgraph that does not publish the field adds values to the enum, since such a value would pass validation with nowhere to go
 
+## Subscriptions
+
+By default the composer leaves the `Subscription` type of the subgraphs out of the supergraph. With `subscriptions: true` it composes it as it does `Query` and `Mutation`: the fields of the `Subscription` type of each subgraph are the supergraph's, with the same rules for entities, for `sdl` and for `onConflict`, and the root type is named by `subscriptionTypeName`.
+
+```js
+const composer = await compose({
+  subscriptions: true,
+  subgraphs: [
+    { name: 'books', server: { host: 'http://books.example.com' } },
+    { name: 'reviews', server: { host: 'http://reviews.example.com' } }
+  ]
+})
+
+const composerService = Fastify()
+composerService.register(Mercurius, {
+  schema: composer.toSdl(),
+  resolvers: composer.getResolvers(),
+  // the supergraph's server serves the subscriptions of its clients
+  subscription: true
+})
+```
+
+The `resolvers` of a `Subscription` field are a `subscribe` and a `resolve` function, as the server a supergraph is served by (here Mercurius, with `subscription: true`) expects them. When a client subscribes, the composer subscribes to the subgraph that publishes the field, and passes each event the subgraph publishes through to the client:
+
+- **Transport.** The subscription is opened over WebSocket, with the `graphql-transport-ws` protocol of [graphql-ws](https://github.com/enisdenjo/graphql-ws), which Mercurius, among others, serves. Each subscription of a client is a connection of its own, so that it is opened with the headers of that client. The URL is the one of the subgraph's `server.host` and `server.graphqlEndpoint` with the scheme of the WebSocket (`http` is `ws`, `https` is `wss`), or the `server.subscriptionUrl` of the subgraph, a string or a function that is called for each subscription, for a subgraph that is reached at another address over WebSocket.
+- **What is sent.** The subscription the subgraph receives is built as the query of a subgraph is: the field with its arguments and the fields of the client's selection that the subgraph resolves, along with the keys of the entities that other subgraphs resolve. For each event, the fields of an entity that another subgraph resolves are queried from that subgraph, as they are for a query.
+- **Headers.** The headers of the request the client subscribes with, those of its upgrade request of a WebSocket, are sent in the handshake to the subgraph, as the headers of a query are sent with it: all of them but `content-type` and `content-length`, and but the ones of the connection of the client, which the connection to the subgraph sets for itself: `host`, `connection`, `upgrade`, `sec-websocket-*` and the other hop-by-hop headers. So a header that identifies the caller, set where the composer is served, reaches the subgraph.
+- **Unsubscribing.** When the client unsubscribes, or its connection closes, the subscription to the subgraph is closed, and its connection with it.
+- **Errors.** When the subgraph completes its subscription, the client's subscription completes. When the subgraph answers with errors, closes the connection, or can not be reached, the client's subscription ends with that error, after the events the subgraph published before.
+
+The composer does not need the subgraphs to publish subscriptions: a subgraph without a `Subscription` type is composed as before. `composer.subscriptionSubgraphs` is the set of the names of those that publish a `Subscription` field, for a server that needs to know whether it can reach them over WebSocket.
+
+A `Subscription` field that more than one subgraph publishes is resolved by `onConflict` as a `Query` or a `Mutation` field is, `'route'` included: the argument selects the subgraph that is subscribed to. A subscription field of a non-null scalar type, as `counter: Int!`, is not supported as a root field of a query is not: declare it as `counter: Int`.
+
 ## API
 
 ### `compose(config)`
@@ -243,6 +277,7 @@ Composition fails, rather than picking a subgraph silently, when a shared root f
           - `host` (string, required) - The host information to connect to.
           - `composeEndpoint` (string, optional) - The endpoint to retrieve the introspection query from. **Default:** `'/.well-known/graphql-composition'`. In case the endpoint is not available, a second call with introspection query will be sent to the `graphqlEndpoint`.
           - `graphqlEndpoint` (string, optional) - The endpoint to make GraphQL queries against. **Default:** `'/graphql'`.
+          - `subscriptionUrl` (string or function, optional) - The WebSocket URL to subscribe to the subgraph at, used with `subscriptions`: a string, or a function that returns the URL, or a promise of it, which is called for each subscription. **Default:** the `host` and the `graphqlEndpoint` with the scheme of the WebSocket, `ws` of `http` and `wss` of `https`.
         - `sdl` (string, optional) - The schema of the subgraph, as SDL. When provided, the Composer uses it instead of retrieving the schema from the subgraph server, so composing does not need the subgraph to be reachable and `composeEndpoint` is not used; queries are still sent to `server.host` and `server.graphqlEndpoint`. The SDL must be a complete, valid schema, for example the output of `printSchema()` of the subgraph schema. See [subgraph schema from SDL](#subgraph-schema-from-sdl).
         - `entities` (object, optional) - Configuration object for working with entities in this subgraph, the values are objects with the the following schema:
           - `resolver` (object, optional) - The resolver to retrieve a list of objects - should return a list - and should accept as a arguments a list of primary keys or foreign keys.
@@ -269,8 +304,10 @@ Composition fails, rather than picking a subgraph silently, when a shared root f
           - `error` (error) - The error.
           - `subgraph` (string) - The erroring subgraph name.
       - `onConflict` (string, optional) - How a type or root field that more than one subgraph publishes is merged: `'error'`, `'first'`, `'last'` or `'route'`, see [same-named types across subgraphs](#same-named-types-across-subgraphs). **Default:** unset: the first subgraph's values for a shared enum and the last subgraph's resolver for a shared root field, with a warning.
+      - `subscriptions` (boolean, optional) - Compose the `Subscription` type of the subgraphs, and resolve its fields by subscribing to the subgraph that publishes them, see [subscriptions](#subscriptions). **Default:** `false`: the `Subscription` type of the subgraphs is not part of the supergraph.
       - `queryTypeName` (string, optional) - The name of the `Query` type in the composed schema. **Default:** `'Query'`.
       - `mutationTypeName` (string, optional) - The name of the `Mutation` type in the composed schema. **Default:** `'Mutation'`.
+      - `subscriptionTypeName` (string, optional) - The name of the `Subscription` type in the composed schema, used with `subscriptions`. **Default:** `'Subscription'`.
 
   - Returns
     - A `Promise` that resolves with a `Composer` instance.
@@ -329,3 +366,7 @@ Returns the supergraph schema as a GraphQL `IntrospectionQuery` object. This rep
 #### `composer.resolvers`
 
 An object containing the GraphQL resolver information for the supergraph.
+
+#### `composer.subscriptionSubgraphs`
+
+A `Set` of the names of the subgraphs that publish at least one field of the `Subscription` type; empty unless the `subscriptions` option is set.
