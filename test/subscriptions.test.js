@@ -666,7 +666,8 @@ test.describe('subscriptions', () => {
       url: subgraph.url,
       headers: {},
       query: 'subscription { counter }',
-      queueSize: 3
+      queueSize: 3,
+      ackTimeout: 1000
     })
     await withTimeout((async () => { while (subgraph.messages.filter(m => m.type === 'subscribe').length === 0) { await sleep(10) } })(), 'subscribed')
     await sleep(200)
@@ -684,6 +685,23 @@ test.describe('subscriptions', () => {
   test('should reject an invalid size of the queue of a subscription', async () => {
     for (const subscriptionQueueSize of [0, -1, 1.5, '10']) {
       await assert.rejects(compose({ subscriptionQueueSize }), /subscriptionQueueSize must be a positive integer/)
+    }
+  })
+
+  test('should end the subscription of the client when the subgraph does not acknowledge the connection', async (t) => {
+    const subgraph = await protocolSubgraph(t, () => {})
+    const client = await composedProtocolSubgraph(t, subgraph, { subscriptionAckTimeout: 100 })
+
+    await assert.rejects(withTimeout(take(client.iterate({ query: 'subscription { counter }' }), 1), 'the error'), (errors) => {
+      assert.match(errors[0].message, /subscription to subgraph 'events' was closed \(code 4504\) Connection acknowledgement timeout/)
+      return true
+    })
+    assert.deepStrictEqual(subgraph.messages.map(m => m.type), ['connection_init'])
+  })
+
+  test('should reject an invalid timeout of the acknowledgement of a subscription', async () => {
+    for (const subscriptionAckTimeout of [0, -1, 1.5, '10']) {
+      await assert.rejects(compose({ subscriptionAckTimeout }), /subscriptionAckTimeout must be a positive integer/)
     }
   })
 
