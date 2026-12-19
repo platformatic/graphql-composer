@@ -551,6 +551,81 @@ test.describe('subscriptions', () => {
     await withTimeout(closed.promise, 'closed')
   })
 
+  test('should fail only the event of a subscription that the subgraph answers with errors', async (t) => {
+    const { GraphQLError } = require('graphql')
+    const subscribed = deferred()
+    const { services, host } = await composedServices(t, [{
+      name: 'events',
+      mercurius: {
+        schema: 'type Event { id: ID! name: String } type Query { ping: String } type Subscription { onEvent: Event }',
+        subscription: true,
+        resolvers: {
+          Event: {
+            name: (event) => {
+              if (event.id === '2') { throw new GraphQLError('the name of 2 is broken', { extensions: { code: 'BROKEN' } }) }
+              return event.name
+            }
+          },
+          Subscription: {
+            onEvent: { subscribe: async (_, args, context) => { const events = await context.pubsub.subscribe('EVENT'); subscribed.resolve(); return events } }
+          }
+        }
+      },
+      listen: true
+    }])
+    const client = createSubscriptionClient(t, host)
+
+    const received = take(client.iterate({ query: 'subscription { onEvent { id name } }' }), 3)
+    await withTimeout(subscribed.promise, 'subscribed')
+    for (const id of ['1', '2', '3']) {
+      services[0].service.graphql.pubsub.publish({ topic: 'EVENT', payload: { onEvent: { id, name: 'name ' + id } } })
+    }
+    const results = await withTimeout(received, 'events')
+
+    assert.strictEqual(results.length, 3)
+    assert.deepStrictEqual(results[0], { data: { onEvent: { id: '1', name: 'name 1' } } })
+    assert.deepStrictEqual(results[1].data, { onEvent: { id: '2', name: null } })
+    assert.strictEqual(results[1].errors.length, 1)
+    assert.strictEqual(results[1].errors[0].message, 'the name of 2 is broken')
+    assert.deepStrictEqual(results[1].errors[0].path, ['onEvent', 'name'])
+    assert.deepStrictEqual(results[1].errors[0].extensions, { code: 'BROKEN' })
+    assert.deepStrictEqual(results[2], { data: { onEvent: { id: '3', name: 'name 3' } } })
+  })
+
+  test('should fail only the event of a subscription whose root field the subgraph fails', async (t) => {
+    const subscribed = deferred()
+    const { services, host } = await composedServices(t, [{
+      name: 'events',
+      mercurius: {
+        schema: 'type Event { id: ID! } type Query { ping: String } type Subscription { last: Event }',
+        subscription: true,
+        resolvers: {
+          Subscription: {
+            last: {
+              subscribe: async (_, args, context) => { const events = await context.pubsub.subscribe('LAST'); subscribed.resolve(); return events },
+              resolve: (event) => { if (event.last.id === '2') { throw new Error('the last of 2 is broken') } return event.last }
+            }
+          }
+        }
+      },
+      listen: true
+    }])
+    const client = createSubscriptionClient(t, host)
+
+    const received = take(client.iterate({ query: 'subscription { last { id } }' }), 3)
+    await withTimeout(subscribed.promise, 'subscribed')
+    for (const id of ['1', '2', '3']) {
+      services[0].service.graphql.pubsub.publish({ topic: 'LAST', payload: { last: { id } } })
+    }
+    const results = await withTimeout(received, 'events')
+
+    assert.deepStrictEqual(results[0], { data: { last: { id: '1' } } })
+    assert.deepStrictEqual(results[1].data, { last: null })
+    assert.strictEqual(results[1].errors[0].message, 'the last of 2 is broken')
+    assert.deepStrictEqual(results[1].errors[0].path, ['last'])
+    assert.deepStrictEqual(results[2], { data: { last: { id: '3' } } })
+  })
+
   test('should end the subscription of the client with the error of the subgraph', async (t) => {
     const { services, host } = await composedServices(t, [{
       name: 'events',
@@ -674,7 +749,7 @@ test.describe('subscriptions', () => {
 
     const results = []
     for (let i = 0; i < 3; i++) { results.push(await events.next()) }
-    assert.deepStrictEqual(results, [1, 2, 3].map(counter => ({ done: false, value: { counter } })))
+    assert.deepStrictEqual(results, [1, 2, 3].map(counter => ({ done: false, value: { data: { counter }, errors: undefined } })))
     await assert.rejects(events.next(), /subscriber of the subscription to subgraph 'events' is too slow: more than 3 events/)
     assert.deepStrictEqual(await events.next(), { done: true, value: undefined })
 
