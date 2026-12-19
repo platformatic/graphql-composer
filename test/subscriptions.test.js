@@ -957,8 +957,7 @@ test.describe('subscriptions', () => {
   test('should end the subscription to the subgraph of a client that does not read', async (t) => {
     const subscribed = deferred()
     const closed = deferred()
-    let ended = false
-    const { services, composer, host } = await composedServices(t, [{
+    const { services, host } = await composedServices(t, [{
       name: 'events',
       mercurius: {
         schema: 'type Query { ping: String } type Subscription { blob: String }',
@@ -973,7 +972,6 @@ test.describe('subscriptions', () => {
                   [Symbol.asyncIterator] () { return this },
                   next: () => events.next(),
                   return: async () => {
-                    ended = true
                     closed.resolve()
                     return events.return()
                   }
@@ -985,18 +983,9 @@ test.describe('subscriptions', () => {
       },
       listen: true
     }], { subscriptionQueueSize: 10 })
-    // how the subscription of the composer to the subgraph ends
-    const failed = deferred()
-    const runSubscription = composer.runSubscription
-    composer.runSubscription = async function (...args) {
-      const events = await runSubscription.apply(this, args)
-      return {
-        [Symbol.asyncIterator] () { return this },
-        next: () => events.next().catch((err) => { failed.resolve(err); throw err }),
-        return: () => events.return()
-      }
-    }
     const socket = new WsWebSocket(host.replace('http', 'ws') + '/graphql', 'graphql-transport-ws')
+    const messages = []
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())))
     await new Promise(resolve => socket.on('open', resolve))
     socket.send(JSON.stringify({ type: 'connection_init' }))
     socket.send(JSON.stringify({ id: '1', type: 'subscribe', payload: { query: 'subscription { blob }' } }))
@@ -1005,20 +994,33 @@ test.describe('subscriptions', () => {
     // a client that stopped reading: what the composer writes to it is not taken from the socket
     socket._socket.pause()
 
-    const blob = 'x'.repeat(8 * 1024)
-    for (let i = 0; i < 20000; i++) {
-      if (ended) { break }
-      services[0].service.graphql.pubsub.publish({ topic: 'BLOB', payload: { blob } })
-      if (i % 100 === 0) { await sleep(10) }
+    const blob = 'x'.repeat(128 * 1024)
+    const publishing = { done: false }
+    closed.promise.then(() => { publishing.done = true })
+    const deadline = Date.now() + 20000
+    while (!publishing.done && Date.now() < deadline) {
+      for (let i = 0; i < 20; i++) {
+        services[0].service.graphql.pubsub.publish({ topic: 'BLOB', payload: { blob } })
+      }
+      await sleep(10)
     }
 
-    // the queue is full: the composer ended its subscription to the subgraph
     try {
-      const err = await withTimeout(failed.promise, 'the end of the subscription')
-      assert.match(err.message, /subscriber of the subscription to subgraph 'events' is too slow: more than 10 events/)
+      // the queue is full: the composer ended its subscription to the subgraph
       await withTimeout(closed.promise, 'the subscription to the subgraph is closed')
+
+      // and the client, when it reads again, is told why after the events that were waiting for it
+      socket._socket.resume()
+      const error = await withTimeout((async () => {
+        for (;;) {
+          const message = messages.find(m => m.type === 'error')
+          if (message) { return message }
+          await sleep(10)
+        }
+      })(), 'the error')
+      assert.match(error.payload[0].message, /subscriber of the subscription to subgraph 'events' is too slow: more than 10 events/)
     } finally {
-      // a service waits for the client to close its connection, that it does not read from
+      // a service waits for the client to close its connection
       socket.terminate()
     }
   })
@@ -1027,10 +1029,21 @@ test.describe('subscriptions', () => {
     const { services, composer, host } = await composedServices(t, [eventsSubgraph()], { subscriptionLimit: 2 })
     const client = createSubscriptionClient(t, host)
     const other = createSubscriptionClient(t, host)
-    const calls = { subscribes: 0 }
+    const calls = { subscribes: 0, returns: 0 }
     const runSubscription = composer.runSubscription
     composer.runSubscription = async function (...args) {
-      try { return await runSubscription.apply(this, args) } finally { calls.subscribes++ }
+      try {
+        const events = await runSubscription.apply(this, args)
+        return {
+          [Symbol.asyncIterator] () { return this },
+          next: () => events.next(),
+          return: async () => {
+            try { return await events.return() } finally { calls.returns++ }
+          }
+        }
+      } finally {
+        calls.subscribes++
+      }
     }
 
     const first = client.iterate({ query: 'subscription { counter }' })
@@ -1050,6 +1063,7 @@ test.describe('subscriptions', () => {
     // and it is room again when a subscription is over
     await second.return()
     await secondEvent
+    await withTimeout((async () => { while (calls.returns < 1) { await sleep(10) } })(), 'the end of the subscription')
     const third = take(client.iterate({ query: 'subscription { counter }' }), 1)
     await sleep(100)
     for (const counter of [1, 2]) {
