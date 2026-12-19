@@ -4,7 +4,7 @@ const assert = require('node:assert')
 const { test } = require('node:test')
 const { createClient } = require('graphql-ws')
 const { WebSocket } = require('undici')
-const { WebSocketServer } = require('ws')
+const { WebSocket: WsWebSocket, WebSocketServer } = require('ws')
 
 const { compose } = require('../')
 const { createGraphqlServices, createComposerService } = require('./helper')
@@ -929,6 +929,98 @@ test.describe('subscriptions', () => {
 
     assert.deepStrictEqual(await withTimeout(received, 'events'), [{ data: { counter: 7 } }])
     assert.deepStrictEqual(urls, [wsUrl])
+  })
+
+  test('should open the subscription at the URL the server option gives as a string', async (t) => {
+    const { services } = await composedServices(t, [eventsSubgraph()])
+    const { service: gateway } = await createComposerService(t, {
+      compose,
+      options: {
+        subscriptions: true,
+        subgraphs: [{
+          name: 'events',
+          server: { host: 'http://127.0.0.1:1', subscriptionUrl: services[0].host.replace('http', 'ws') + '/graphql' },
+          sdl: eventsSchema
+        }]
+      },
+      mercurius: { subscription: true }
+    })
+    const client = createSubscriptionClient(t, await gateway.listen())
+
+    const received = take(client.iterate({ query: 'subscription { counter }' }), 1)
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'COUNTER', payload: { counter: 7 } })
+
+    assert.deepStrictEqual(await withTimeout(received, 'events'), [{ data: { counter: 7 } }])
+  })
+
+  test('should end the subscription to the subgraph of a client that does not read', async (t) => {
+    const subscribed = deferred()
+    const closed = deferred()
+    let ended = false
+    const { services, composer, host } = await composedServices(t, [{
+      name: 'events',
+      mercurius: {
+        schema: 'type Query { ping: String } type Subscription { blob: String }',
+        subscription: true,
+        resolvers: {
+          Subscription: {
+            blob: {
+              subscribe: async (_, args, context) => {
+                const events = (await context.pubsub.subscribe('BLOB'))[Symbol.asyncIterator]()
+                subscribed.resolve()
+                return {
+                  [Symbol.asyncIterator] () { return this },
+                  next: () => events.next(),
+                  return: async () => {
+                    ended = true
+                    closed.resolve()
+                    return events.return()
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      listen: true
+    }], { subscriptionQueueSize: 10 })
+    // how the subscription of the composer to the subgraph ends
+    const failed = deferred()
+    const runSubscription = composer.runSubscription
+    composer.runSubscription = async function (...args) {
+      const events = await runSubscription.apply(this, args)
+      return {
+        [Symbol.asyncIterator] () { return this },
+        next: () => events.next().catch((err) => { failed.resolve(err); throw err }),
+        return: () => events.return()
+      }
+    }
+    const socket = new WsWebSocket(host.replace('http', 'ws') + '/graphql', 'graphql-transport-ws')
+    await new Promise(resolve => socket.on('open', resolve))
+    socket.send(JSON.stringify({ type: 'connection_init' }))
+    socket.send(JSON.stringify({ id: '1', type: 'subscribe', payload: { query: 'subscription { blob }' } }))
+    await withTimeout(subscribed.promise, 'subscribed')
+    await sleep(100)
+    // a client that stopped reading: what the composer writes to it is not taken from the socket
+    socket._socket.pause()
+
+    const blob = 'x'.repeat(8 * 1024)
+    for (let i = 0; i < 20000; i++) {
+      if (ended) { break }
+      services[0].service.graphql.pubsub.publish({ topic: 'BLOB', payload: { blob } })
+      if (i % 100 === 0) { await sleep(10) }
+    }
+
+    // the queue is full: the composer ended its subscription to the subgraph
+    try {
+      const err = await withTimeout(failed.promise, 'the end of the subscription')
+      assert.match(err.message, /subscriber of the subscription to subgraph 'events' is too slow: more than 10 events/)
+      await withTimeout(closed.promise, 'the subscription to the subgraph is closed')
+    } finally {
+      // a service waits for the client to close its connection, that it does not read from
+      socket.terminate()
+    }
   })
 
   test('should derive the WebSocket URL of a subgraph of its server', async (t) => {
