@@ -114,6 +114,17 @@ const cases = [
     }
   },
   {
+    name: 'should get error when onSubgraphResponse is not a function',
+    config: {
+      subgraphs: [{ server: { host: 'http://graph1.local' } }],
+      onSubgraphResponse: 1
+    },
+    expect: {
+      name: 'TypeError',
+      message: 'onSubgraphResponse must be a function'
+    }
+  },
+  {
     name: 'should get error when subgraph entities is not an object',
     config: {
       subgraphs: [

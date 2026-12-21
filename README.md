@@ -268,6 +268,10 @@ Composition fails, rather than picking a subgraph silently, when a shared root f
       - `onSubgraphError` (function, optional) - Hook called when an error occurs getting schema from a subgraph. The default function will throw the error. The arguments are:
           - `error` (error) - The error.
           - `subgraph` (string) - The erroring subgraph name.
+      - `onSubgraphResponse` (function, optional) - Hook called with the response of each query that the Composer sends to a subgraph to resolve a request, before its body is read, so the response headers of the subgraphs can be used for the response of the request, as its `cache-control`. The arguments are:
+          - `context` (object) - The GraphQL context of the request, with `reply`.
+          - `subgraph` (string) - The name of the subgraph.
+          - `response` (object) - The `statusCode` and the `headers` of the response of the subgraph.
       - `onConflict` (string, optional) - How a type or root field that more than one subgraph publishes is merged: `'error'`, `'first'`, `'last'` or `'route'`, see [same-named types across subgraphs](#same-named-types-across-subgraphs). **Default:** unset: the first subgraph's values for a shared enum and the last subgraph's resolver for a shared root field, with a warning.
       - `queryTypeName` (string, optional) - The name of the `Query` type in the composed schema. **Default:** `'Query'`.
       - `mutationTypeName` (string, optional) - The name of the `Mutation` type in the composed schema. **Default:** `'Mutation'`.
