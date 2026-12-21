@@ -245,8 +245,11 @@ const composerService = Fastify()
 composerService.register(Mercurius, {
   schema: composer.toSdl(),
   resolvers: composer.getResolvers(),
-  // the supergraph's server serves the subscriptions of its clients
-  subscription: true
+  // the supergraph's server serves the subscriptions of its clients, and gives the composer the
+  // headers of each connection (see Headers, below)
+  subscription: {
+    context: (socket, request) => composer.subscriptionContext(socket, request)
+  }
 })
 ```
 
@@ -254,7 +257,7 @@ The `resolvers` of a `Subscription` field are a `subscribe` and a `resolve` func
 
 - **Transport.** The subscription is opened over WebSocket, with the `graphql-transport-ws` protocol of [graphql-ws](https://github.com/enisdenjo/graphql-ws), which Mercurius, among others, serves. Each subscription of a client is a connection of its own, so that it is opened with the headers of that client. The URL is the one of the subgraph's `server.host` and `server.graphqlEndpoint` with the scheme of the WebSocket (`http` is `ws`, `https` is `wss`), or the `server.subscriptionUrl` of the subgraph, a string or a function that is called for each subscription, for a subgraph that is reached at another address over WebSocket. A URL that is not a `ws:` or `wss:` URL ends the subscription of the client with an error.
 - **What is sent.** The subscription the subgraph receives is built as the query of a subgraph is: the field with its arguments and the fields of the client's selection that the subgraph resolves, along with the keys of the entities that other subgraphs resolve. For each event, the fields of an entity that another subgraph resolves are queried from that subgraph, as they are for a query.
-- **Headers.** The headers of the request the client subscribes with, those of its upgrade request of a WebSocket, are sent in the handshake to the subgraph, as the headers of a query are sent with it: all of them but `content-type` and `content-length`, and but the ones of the connection of the client, which the connection to the subgraph sets for itself: `host`, `connection`, `upgrade`, `sec-websocket-*` and the other hop-by-hop headers. So a header that identifies the caller, set where the composer is served, reaches the subgraph. Only the headers of the upgrade request are sent, as the client sent them: what the client sends in the payload of `connection_init` is not, even where the server adds it to the headers of the request (Mercurius does), since a client could use it to set a header the subgraph trusts, or send one that is not a legal header. The same headers are sent with the queries for the entities of other subgraphs that each event needs.
+- **Headers.** The headers of the request the client subscribes with, those of its upgrade request of a WebSocket, are sent in the handshake to the subgraph, as the headers of a query are sent with it: all of them but `content-type` and `content-length`, and but the ones of the connection of the client, which the connection to the subgraph sets for itself: `host`, `connection`, `upgrade`, `sec-websocket-*` and the other hop-by-hop headers. So a header that identifies the caller, set where the composer is served, reaches the subgraph. Which headers of the upgrade request: the server decides, by its hooks. When it gives the connection its context with `composer.subscriptionContext`, as above, they are the headers of the upgrade request as its hooks left them, so a header a hook sets or replaces, as for the identity of the caller, reaches the subgraph as the hook set it, and not as the client sent it. The server must give the context when the connection is opened, as Mercurius does with `subscription.context` at `connection_init`: it is a copy of the headers at that time. Without it the headers are those the client sent in the upgrade request. Either way the payload of `connection_init` is never sent as a header, even where the server adds it to the headers of the request (Mercurius does, when the client subscribes), since a client could use it to set a header the subgraph trusts, or send one that is not a legal header. The same headers are sent with the queries for the entities of other subgraphs that each event needs.
 - **Slow clients.** The events wait for the client in a queue of its subscription. When more than `subscriptionQueueSize` of them wait, as when the client does not read what is sent to it, the subscription ends with an error that says so, after the events that were waiting, and its connection to the subgraph is closed.
 - **Acknowledgement.** A subgraph that accepts the connection has `subscriptionAckTimeout` to acknowledge it, which it does as the protocol says before anything is subscribed. Past that the connection is closed and the client's subscription ends with an error.
 - **Limits.** Each subscription is a socket to the subgraph, so one connection of a client could open as many as it liked. A connection may have `subscriptionLimit` subscriptions at once; one more is refused with an error, and is possible again when one of them is over.
@@ -374,6 +377,10 @@ Returns the supergraph schema as a GraphQL `IntrospectionQuery` object. This rep
 #### `composer.resolvers`
 
 An object containing the GraphQL resolver information for the supergraph.
+
+#### `composer.subscriptionContext(socket, request)`
+
+The context of the connection of a client that a server serves subscriptions with, `{ subscriptionHeaders }`: a copy of the headers of the upgrade `request`, for the headers the subscriptions of the connection are opened to the subgraphs with, see [subscriptions](#subscriptions). It is given to Mercurius as `subscription: { context: (socket, request) => composer.subscriptionContext(socket, request) }`.
 
 #### `composer.subscriptionSubgraphs`
 

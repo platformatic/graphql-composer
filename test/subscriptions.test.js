@@ -153,10 +153,11 @@ function eventsSubgraph ({ name = 'events', onSubscribe, schema = eventsSchema }
   }
 }
 
-async function composedServices (t, configs, options = {}) {
+async function composedServices (t, configs, { configure, mercurius, ...options } = {}) {
   const services = await createGraphqlServices(t, configs)
   const { composer, service } = await createComposerService(t, {
     compose,
+    configure,
     options: {
       subscriptions: true,
       ...options,
@@ -166,7 +167,7 @@ async function composedServices (t, configs, options = {}) {
         ...options.subgraphs?.[s.name]
       }))
     },
-    mercurius: { subscription: true }
+    mercurius: (composer) => ({ subscription: true, ...mercurius?.(composer) })
   })
   const host = await service.listen()
   return { services, composer, service, host }
@@ -479,6 +480,135 @@ test.describe('subscriptions', () => {
     await withTimeout(received, 'events')
 
     assert.deepStrictEqual(seen, [undefined])
+  })
+
+  // the server gives the composer the headers of each connection, as its hooks left them
+  const withHeadersContext = (composer) => ({
+    subscription: { context: (socket, request) => composer.subscriptionContext(socket, request) }
+  })
+
+  // a header of the caller that a hook of the server sets, as of the one it verified, replacing what the client sent
+  const verifyPrincipal = (service) => {
+    service.addHook('onRequest', async (request) => { request.headers['x-principal'] = 'user:verified' })
+  }
+
+  async function subscribedHeaders (t, { configure, headers, connectionParams }) {
+    const seen = []
+    const { services, host } = await composedServices(t, [eventsSubgraph({
+      onSubscribe: ({ context }) => seen.push(context.request.headers)
+    })], { configure, mercurius: withHeadersContext })
+    const client = createSubscriptionClient(t, host, { headers, connectionParams })
+
+    const received = take(client.iterate({ query: 'subscription { onEvent(topic: "t") { id } }' }), 1)
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'EVENT.t', payload: { onEvent: { id: '1' } } })
+    await withTimeout(received, 'events')
+
+    assert.strictEqual(seen.length, 1)
+    return seen[0]
+  }
+
+  test('should send a header that a hook of the server sets on the upgrade request to the subgraph', async (t) => {
+    // the client sends no x-principal
+    const seen = await subscribedHeaders(t, { configure: verifyPrincipal })
+
+    assert.strictEqual(seen['x-principal'], 'user:verified')
+  })
+
+  test('should send a header that a hook of the server replaces as it left it to the subgraph', async (t) => {
+    const seen = await subscribedHeaders(t, { configure: verifyPrincipal, headers: { 'x-principal': 'user:admin' } })
+
+    assert.strictEqual(seen['x-principal'], 'user:verified')
+  })
+
+  test('should not send a header that a hook of the server removes to the subgraph', async (t) => {
+    const seen = await subscribedHeaders(t, {
+      configure: (service) => service.addHook('onRequest', async (request) => { delete request.headers['x-principal'] }),
+      headers: { 'x-principal': 'user:admin' }
+    })
+
+    assert.strictEqual(seen['x-principal'], undefined)
+  })
+
+  test('should not send the connection params of the client as headers to the subgraph, whatever the hooks set', async (t) => {
+    const seen = await subscribedHeaders(t, {
+      configure: verifyPrincipal,
+      headers: { 'x-trace': 'one' },
+      // Mercurius adds what is not set yet of these to the headers of the request, as the client subscribes
+      connectionParams: { 'x-principal': 'user:admin', 'X-Principal': 'user:admin', 'x-role': 'admin', 'x-trace': 'two' }
+    })
+
+    assert.strictEqual(seen['x-principal'], 'user:verified')
+    assert.strictEqual(seen['x-trace'], 'one')
+    assert.strictEqual(seen['x-role'], undefined)
+  })
+
+  test('should not send a connection param of the client as a header that no hook sets to the subgraph', async (t) => {
+    // the server does not set x-principal for this caller, so it is not set on the request yet when the client subscribes
+    const seen = await subscribedHeaders(t, { connectionParams: { 'x-principal': 'user:admin' } })
+
+    assert.strictEqual(seen['x-principal'], undefined)
+  })
+
+  test('should send the headers of the connection with the queries for the entities of an event', async (t) => {
+    const seen = []
+    const bookAdded = deferred()
+    const argsAdapter = (partialResults) => ({ ids: partialResults.map(r => r.id) })
+    const services = await createGraphqlServices(t, [
+      {
+        name: 'books',
+        mercurius: {
+          schema: 'type Book { id: ID! title: String } type Query { getBooksByIds(ids: [ID]!): [Book]! } type Subscription { bookAdded: Book }',
+          subscription: true,
+          resolvers: {
+            Query: { getBooksByIds: (_, { ids }) => ids.map(id => ({ id, title: 'The first' })) },
+            Subscription: {
+              bookAdded: { subscribe: async (_, args, context) => { const events = await context.pubsub.subscribe('BOOK_ADDED'); bookAdded.resolve(); return events } }
+            }
+          }
+        },
+        listen: true
+      },
+      {
+        name: 'reviews',
+        mercurius: {
+          schema: 'type Review { id: ID! rating: Int! } type Book { id: ID! reviews: [Review]! } type Query { getReviewBookByIds(ids: [ID]!): [Book]! }',
+          resolvers: {
+            Query: {
+              getReviewBookByIds: (_, { ids }, context) => {
+                seen.push(context.reply.request.headers)
+                return ids.map(id => ({ id, reviews: [{ id: 'r1', rating: 5 }] }))
+              }
+            }
+          }
+        },
+        listen: true
+      }
+    ])
+    const entities = {
+      books: { Book: { pkey: 'id', resolver: { name: 'getBooksByIds', argsAdapter } } },
+      reviews: { Book: { pkey: 'id', resolver: { name: 'getReviewBookByIds', argsAdapter } } }
+    }
+    const { service } = await createComposerService(t, {
+      compose,
+      configure: verifyPrincipal,
+      options: { subscriptions: true, subgraphs: services.map(s => ({ name: s.name, server: { host: s.host }, entities: entities[s.name] })) },
+      mercurius: withHeadersContext
+    })
+    const host = await service.listen()
+    const client = createSubscriptionClient(t, host, {
+      headers: { 'x-principal': 'user:admin' },
+      connectionParams: { 'x-principal': 'user:admin', 'x-role': 'admin' }
+    })
+
+    const received = take(client.iterate({ query: 'subscription { bookAdded { id reviews { rating } } }' }), 1)
+    await withTimeout(bookAdded.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'BOOK_ADDED', payload: { bookAdded: { id: '1' } } })
+    assert.deepStrictEqual(await withTimeout(received, 'events'), [{ data: { bookAdded: { id: '1', reviews: [{ rating: 5 }] } } }])
+
+    assert.strictEqual(seen.length, 1)
+    assert.strictEqual(seen[0]['x-principal'], 'user:verified')
+    assert.strictEqual(seen[0]['x-role'], undefined)
   })
 
   test('should subscribe whatever the connection params of the client are', async (t) => {
