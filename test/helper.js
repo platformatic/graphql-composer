@@ -7,16 +7,19 @@ const Mercurius = require('mercurius')
 
 const introspectionQuery = getIntrospectionQuery()
 
-async function createComposerService (t, { compose, options, mercurius }) {
+async function createComposerService (t, { compose, options, mercurius, configure }) {
   const composer = await compose(options)
   const service = Fastify()
   t.after(async () => { try { await service.close() } catch { } })
+
+  // hooks and the like of the composer's server, added before Mercurius is registered
+  configure?.(service, composer)
 
   service.register(Mercurius, {
     schema: composer.toSdl(),
     resolvers: composer.getResolvers(),
     graphiql: true,
-    ...mercurius
+    ...(typeof mercurius === 'function' ? mercurius(composer) : mercurius)
   })
 
   return { composer, service }
