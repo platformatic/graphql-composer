@@ -10,6 +10,7 @@ const {
   graphqlRequest
 } = require('./helper')
 const { compose } = require('../lib')
+const { buildQuery } = require('../lib/query-builder')
 
 const JSONScalar = new GraphQLScalarType({
   name: 'JSON',
@@ -212,4 +213,129 @@ test('should pass variables to the subgraph of a field resolved as an entity', a
   const result = await graphqlRequest(service, query, { id: '1', tag: 'new' })
 
   assert.deepStrictEqual(result, { book: { id: '1', reviews: ['1 new'] } })
+})
+
+// the arguments built from parent results by an argsAdapter, not written by the client
+async function setupAdapter (t, argsAdapter, args) {
+  const received = []
+  const services = await createGraphqlServices(t, [
+    {
+      name: 'books-subgraph',
+      mercurius: {
+        schema: 'type Book { id: ID! } type Query { book(id: ID!): Book books(ids: [ID]!): [Book] }',
+        resolvers: { Query: { book: (_, { id }) => ({ id }), books: (_, { ids }) => ids.map(id => ({ id })) } }
+      },
+      listen: true
+    },
+    {
+      name: 'reviews-subgraph',
+      mercurius: {
+        schema: `
+          scalar JSON
+          input Where { ids: [ID!]!, author: ID, editor: ID!, meta: JSON }
+          type Book { id: ID! reviews: [String] }
+          type Query { reviewsBooks(${args}): [Book] }
+        `,
+        resolvers: {
+          Query: {
+            reviewsBooks: (_, args) => {
+              received.push(JSON.parse(JSON.stringify(args)))
+              return [{ id: '1' }]
+            }
+          },
+          Book: { reviews: () => ['good'] }
+        }
+      },
+      listen: true
+    }
+  ])
+  Object.assign(services[1].service.graphql.schema.getType('JSON'), {
+    serialize: JSONScalar.serialize,
+    parseValue: JSONScalar.parseValue,
+    parseLiteral: JSONScalar.parseLiteral
+  })
+
+  const options = {
+    subgraphs: services.map((service, i) => ({
+      name: service.name,
+      server: { host: service.host },
+      entities: {
+        Book: {
+          pkey: 'id',
+          resolver: i === 0
+            ? { name: 'books', argsAdapter: books => ({ ids: books.map(b => b.id) }) }
+            : { name: 'reviewsBooks', argsAdapter }
+        }
+      }
+    }))
+  }
+  const { service } = await createComposerService(t, { compose, options })
+
+  return { service, received }
+}
+
+test('should pass the nulls of an argsAdapter to the subgraph', async (t) => {
+  const { service, received } = await setupAdapter(t,
+    books => ({ ids: [null, ...books.map(b => b.id)], tag: null }),
+    'ids: [ID]!, tag: String = "default"')
+
+  const result = await graphqlRequest(service, '{ book(id: "1") { reviews } }')
+
+  assert.deepStrictEqual(result, { book: { reviews: ['good'] } })
+  assert.deepStrictEqual(received, [{ ids: [null, '1'], tag: null }])
+})
+
+test('should pass a JSON value of an argsAdapter with any keys to the subgraph', async (t) => {
+  const { service, received } = await setupAdapter(t,
+    books => ({ ids: books.map(b => b.id), meta: json, where: { ids: ['1'], editor: 'e', meta: json } }),
+    'ids: [ID]!, meta: JSON, where: Where')
+
+  await graphqlRequest(service, '{ book(id: "1") { reviews } }')
+
+  assert.deepStrictEqual(received, [{ ids: ['1'], meta: json, where: { ids: ['1'], editor: 'e', meta: json } }])
+})
+
+test('should leave out the nulls of an argsAdapter the subgraph types do not allow', async (t) => {
+  const { service, received } = await setupAdapter(t,
+    books => ({ ids: [null, ...books.map(b => b.id)], tag: null, where: { ids: [null, '1'], author: null, editor: null } }),
+    'ids: [ID!]!, tag: String! = "default", where: Where')
+
+  // the `editor` the adapter leaves null is required: the subgraph refuses, as for an absent field
+  await assert.rejects(graphqlRequest(service, '{ book(id: "1") { reviews } }'), errors => {
+    assert.match(errors[0].message, /editor/)
+    return true
+  })
+  assert.deepStrictEqual(received, [])
+})
+
+test('should leave out the null items of a non-null list of an argsAdapter', async (t) => {
+  const { service, received } = await setupAdapter(t,
+    books => ({ ids: [null, ...books.map(b => b.id)], tag: null, where: { ids: [null, '1'], author: null, editor: 'e' } }),
+    'ids: [ID!]!, tag: String! = "default", where: Where')
+
+  await graphqlRequest(service, '{ book(id: "1") { reviews } }')
+
+  assert.deepStrictEqual(received, [{ ids: ['1'], tag: 'default', where: { ids: ['1'], author: null, editor: 'e' } }])
+})
+
+test('should not collide the variables of an argsAdapter with the ones of the client', async (t) => {
+  const { service, received } = await setupAdapter(t,
+    books => ({ ids: books.map(b => b.id) }),
+    'ids: [ID]!')
+
+  const query = 'query ($_composer_ids: ID!) { book(id: $_composer_ids) { reviews } }'
+  const result = await graphqlRequest(service, query, { _composer_ids: '1' })
+
+  assert.deepStrictEqual(result, { book: { reviews: ['good'] } })
+  assert.deepStrictEqual(received, [{ ids: ['1'] }])
+})
+
+test('should print as a literal an argument of an argsAdapter the subgraph does not declare', () => {
+  const argsAdapter = () => ({ list: [1, null, 'a'], where: { id: 'b', tag: null }, tag: null })
+  const query = { operation: 'query', resolver: { name: 'books', argsAdapter }, selection: [] }
+
+  const built = buildQuery(query, { data: [{}] }, undefined, { args: [] })
+
+  assert.strictEqual(built.query, 'query { books(list: [1, "a"], where: { id: "b" })  }')
+  assert.strictEqual(built.variables, undefined)
 })
