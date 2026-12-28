@@ -445,6 +445,25 @@ test.describe('subscriptions', () => {
     assert.strictEqual(seen[0]['sec-websocket-protocol'], 'graphql-transport-ws')
   })
 
+  test('should log the headers of a subscription without the credentials of the client', async (t) => {
+    const logged = []
+    const logger = { trace () {}, info () {}, warn () {}, error () {}, fatal () {}, child () { return logger }, debug (entry, message) { logged.push({ entry, message }) } }
+    const { services, host } = await composedServices(t, [eventsSubgraph()], { logger })
+    const client = createSubscriptionClient(t, host, {
+      headers: { 'x-principal': 'user:alice', authorization: 'Bearer token', cookie: 'access_token=abc' }
+    })
+
+    const received = take(client.iterate({ query: 'subscription { onEvent(topic: "t") { id } }' }), 1)
+    await withTimeout(services[0].config.subscribed.promise, 'subscribed')
+    services[0].service.graphql.pubsub.publish({ topic: 'EVENT.t', payload: { onEvent: { id: '1' } } })
+    await withTimeout(received, 'events')
+
+    const [run] = logged.filter(({ message }) => message === 'run subgraph subscription')
+    assert.strictEqual(run.entry.headers['x-principal'], 'user:alice')
+    assert.strictEqual(run.entry.headers.cookie, undefined)
+    assert.strictEqual(run.entry.headers.authorization, undefined)
+  })
+
   test('should send only the headers of the upgrade request of the client to the subgraph', async (t) => {
     const seen = []
     const { services, host } = await composedServices(t, [eventsSubgraph({
